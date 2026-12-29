@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Skoda Navi</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: -apple-system, system-ui, sans-serif; background: #111; color: #fff; }
+  body { display: flex; flex-direction: column; height: 100dvh; }
+  #top { flex: 0 0 auto; padding: calc(8px + env(safe-area-inset-top)) 10px 8px; }
+  #guide { display: flex; gap: 12px; align-items: center; min-height: 80px; }
+  #arrow { font-size: 56px; width: 70px; text-align: center; color: #4ade80; }
+  #dist { font-size: 30px; font-weight: 700; }
+  #text { font-size: 18px; }
+  #status { font-size: 13px; color: #aaa; margin: 4px 0; }
+  .row { display: flex; gap: 6px; margin-top: 6px; }
+  input, button { font-size: 16px; padding: 10px; border-radius: 8px; border: 0; }
+  input { flex: 1; min-width: 0; }
+  button { background: #2563eb; color: #fff; }
+  button.grey { background: #444; }
+  #results button { display: block; width: 100%; margin-top: 4px; text-align: left; background: #333; }
+  #results { max-height: 30vh; overflow: auto; }
+  #map { flex: 1 1 auto; min-height: 200px; }
+</style>
+</head>
+<body>
+<div id="top">
+  <div id="guide">
+    <div id="arrow">•</div>
+    <div><div id="dist">–</div><div id="text">Ziel eingeben</div></div>
+  </div>
+  <div id="status">Display nicht verbunden</div>
+  <form class="row" id="search">
+    <input id="query" placeholder="Zieladresse" autocomplete="off">
+    <button>Suchen</button>
+  </form>
+  <div id="results"></div>
+  <div class="row">
+    <button id="connect">Display verbinden</button>
+    <button id="test" class="grey">Test</button>
+    <button id="sim" class="grey">Simulation</button>
+    <button id="stop" class="grey">Stopp</button>
+  </div>
+</div>
+<div id="map"></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+"use strict";
+const SERVICE = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+const CHARACTERISTIC = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+const ROUTER = "https://routing.openstreetmap.de/routed-car/route/v1/driving/";
+const GEOCODER = "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&accept-language=de&q=";
+
+const $ = id => document.getElementById(id);
+const map = L.map("map").setView([47.6, 14.1], 7);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+  { maxZoom: 19, attribution: "&copy; OpenStreetMap-Mitwirkende" }).addTo(map);
+
+let position = null, marker = null, line = null;
+let route = null, destination = null;
+let offCount = 0, lastReroute = 0, simTimer = null;
+let characteristic = null, device = null;
+let pending = null, writing = false, lastSent = "";
+
+function status(t) { $("status").textContent = t; }
+
+// ---------- Geometrie ----------
+function meters(a, b) {
+  const R = 6371000, r = Math.PI / 180;
+  const x = (b[1] - a[1]) * r * Math.cos((a[0] + b[0]) * r / 2);
+  const y = (b[0] - a[0]) * r;
+  return Math.hypot(x, y) * R;
+}
+
+// Projiziert p auf die Strecke a-b: Anteil t und Abstand in Metern
+function project(p, a, b) {
+  const k = Math.cos(p[0] * Math.PI / 180);
+  const dx = (b[1] - a[1]) * k, dy = b[0] - a[0];
+  const px = (p[1] - a[1]) * k, py = p[0] - a[0];
+  const len = dx * dx + dy * dy;
+  const t = len ? Math.max(0, Math.min(1, (px * dx + py * dy) / len)) : 0;
+  return { t, off: meters(p, [a[0] + t * dy, a[1] + t * (b[1] - a[1])]) };
+}
+
+function buildRoute(osrm) {
+  const points = [], cum = [], steps = [];
+  for (const step of osrm.legs[0].steps) {
+    const coords = step.geometry.coordinates.map(c => [c[1], c[0]]);
+    const startAt = points.length ? cum[cum.length - 1] : 0;
+    for (const c of coords) {
+      const last = points[points.length - 1];
+      if (last && last[0] === c[0] && last[1] === c[1]) continue;
+      cum.push(last ? cum[cum.length - 1] + meters(last, c) : 0);
+      points.push(c);
+    }
+    steps.push({ at: startAt, type: step.maneuver.type, modifier: step.maneuver.modifier,
+                 exit: step.maneuver.exit, name: step.name || step.ref || "" });
+  }
+  return { points, cum, steps, progress: 0, total: cum[cum.length - 1] };
+}
+
+// Sucht zuerst in der Nähe des letzten Fortschritts, sonst auf der ganzen Route
+function locate(r, p) {
+  const search = (from, to) => {
+    let best = { off: Infinity, s: r.progress };
+    for (let i = 0; i < r.points.length - 1; i++) {
+      if (r.cum[i + 1] < from || r.cum[i] > to) continue;
+      const q = project(p, r.points[i], r.points[i + 1]);
+      if (q.off < best.off) best = { off: q.off, s: r.cum[i] + q.t * (r.cum[i + 1] - r.cum[i]) };
+    }
+    return best;
+  };
+  const near = search(r.progress - 100, r.progress + 500);
+  return near.off < 50 ? near : search(0, r.total);
+}
+
+// ---------- Anweisungen ----------
+function describe(s) {
+  const dir = {
+    "left": ["←", "links abbiegen"], "right": ["→", "rechts abbiegen"],
+    "slight left": ["↖", "leicht links"], "slight right": ["↗", "leicht rechts"],
+    "sharp left": ["↙", "scharf links"], "sharp right": ["↘", "scharf rechts"],
+    "straight": ["↑", "geradeaus"], "uturn": ["↶", "wenden"]
+  };
+  let [arrow, text] = dir[s.modifier] || ["↑", "geradeaus"];
+  if (s.type === "arrive") return { arrow: "⚑", text: "Ziel erreicht" };
+  if (s.type === "depart") return { arrow: "↑", text: "losfahren" };
+  if (s.type === "roundabout" || s.type === "rotary")
+    return { arrow: "↻", text: "Kreisverkehr" + (s.exit ? ", " + s.exit + ". Ausfahrt" : "") };
+  const side = (s.modifier || "").includes("left") ? "links"
+             : (s.modifier || "").includes("right") ? "rechts" : "";
+  if (s.type === "off ramp") text = ("Ausfahrt " + side).trim();
+  if (s.type === "on ramp") text = ("Auffahrt " + side).trim();
+  if (s.type === "fork") text = side ? side + " halten" : "geradeaus";
+  if (s.type === "merge") text = "einfädeln";
+  return { arrow, text };
+}
+
+function formatDistance(m) {
+  if (m >= 1000) return (m / 1000).toFixed(1).replace(".", ",") + " km";
+  return (m > 200 ? Math.round(m / 50) * 50 : Math.round(m / 10) * 10) + " m";
+}
+
+// ---------- Navigation ----------
+function update(p) {
+  position = p;
+  if (!marker) { marker = L.circleMarker(p, { radius: 8, color: "#fff", fillColor: "#2563eb", fillOpacity: 1 }).addTo(map); map.setView(p, 16); }
+  marker.setLatLng(p);
+  if (!route) return;
+  map.setView(p, Math.max(map.getZoom(), 16), { animate: false });
+
+  const where = locate(route, p);
+  if (where.off > 50) {
+    if (++offCount >= 3 && !simTimer && Date.now() - lastReroute > 15000) calculate();
+    return;
+  }
+  offCount = 0;
+  route.progress = where.s;
+
+  if (route.total - where.s < 25) return show("⚑", "", "Ziel erreicht");
+  const next = route.steps.find(s => s.type !== "depart" && s.at > where.s + 10)
+            || route.steps[route.steps.length - 1];
+  const d = describe(next);
+  if (next.type === "arrive") d.text = "Ziel";
+  show(d.arrow, formatDistance(Math.max(0, next.at - where.s)), d.text + (next.name ? " - " + next.name : ""));
+}
+
+function show(arrow, dist, text) {
+  $("arrow").textContent = arrow;
+  $("dist").textContent = dist || "–";
+  $("text").textContent = text;
+  send(dist ? "In " + dist + " " + text : text);
+}
+
+async function calculate() {
+  if (!position) return status("Warte auf GPS. Standortzugriff erlauben.");
+  if (!destination) return;
+  lastReroute = Date.now();
+  offCount = 0;
+  const target = destination;
+  const url = ROUTER + position[1] + "," + position[0] + ";" + target[1] + "," + target[0]
+            + "?steps=true&overview=false&geometries=geojson";
+  try {
+    status("Route wird berechnet …");
+    const data = await (await fetch(url)).json();
+    if (target !== destination) return;
+    if (data.code !== "Ok") throw new Error(data.code);
+    route = buildRoute(data.routes[0]);
+    if (line) line.remove();
+    line = L.polyline(route.points, { color: "#2563eb", weight: 6 }).addTo(map);
+    status("Route: " + formatDistance(route.total) + (characteristic ? " · Display verbunden" : " · Display nicht verbunden"));
+    update(position);
+  } catch (e) {
+    status("Route fehlgeschlagen: " + e.message);
+  }
+}
+
+$("search").onsubmit = async e => {
+  e.preventDefault();
+  const q = $("query").value.trim();
+  if (!q) return;
+  $("query").blur();
+  try {
+    const found = await (await fetch(GEOCODER + encodeURIComponent(q))).json();
+    $("results").replaceChildren(...found.map(f => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = f.display_name;
+      b.onclick = () => {
+        $("results").replaceChildren();
+        destination = [Number(f.lat), Number(f.lon)];
+        keepAwake();
+        calculate();
+      };
+      return b;
+    }));
+    if (!found.length) status("Keine Adresse gefunden");
+  } catch (err) {
+    status("Suche fehlgeschlagen: " + err.message);
+  }
+};
+
+function stopSimulation() { clearInterval(simTimer); simTimer = null; }
+
+$("sim").onclick = () => {
+  if (!route) return status("Zuerst ein Ziel wählen");
+  stopSimulation();
+  let s = 0, i = 0;
+  route.progress = 0;
+  simTimer = setInterval(() => {
+    s += 25;
+    while (i < route.cum.length - 2 && route.cum[i + 1] < s) i++;
+    const a = route.points[i], b = route.points[i + 1] || a;
+    const len = (route.cum[i + 1] - route.cum[i]) || 1;
+    const t = Math.min(1, (s - route.cum[i]) / len);
+    update([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+    if (s >= route.total) stopSimulation();
+  }, 1000);
+};
+
+$("stop").onclick = () => {
+  stopSimulation();
+  route = null; destination = null;
+  if (line) line.remove();
+  show("•", "", "Navigation beendet");
+};
+
+// ---------- Bluetooth ----------
+// Displayschriften kennen oft keine Umlaute, daher ersetzen
+function plain(t) {
+  const map = { "ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss" };
+  return t.replace(/[äöüÄÖÜß]/g, c => map[c]).normalize("NFKD").replace(/[^\x20-\x7e]/g, "").slice(0, 100);
+}
+
+async function send(text) {
+  pending = plain(text);
+  if (writing) return;
+  writing = true;
+  while (characteristic && pending !== null && pending !== lastSent) {
+    const value = pending;
+    try {
+      const bytes = new TextEncoder().encode(value);
+      if (characteristic.writeValueWithResponse) await characteristic.writeValueWithResponse(bytes);
+      else await characteristic.writeValue(bytes);
+      lastSent = value;
+    } catch (e) {
+      status("Senden fehlgeschlagen: " + e.message);
+      break;
+    }
+  }
+  writing = false;
+}
+
+async function connectGatt() {
+  const server = await device.gatt.connect();
+  const service = await server.getPrimaryService(SERVICE);
+  characteristic = await service.getCharacteristic(CHARACTERISTIC);
+  status("Display verbunden");
+  lastSent = "";
+  if (pending) send(pending);
+}
+
+async function reconnect() {
+  characteristic = null;
+  status("Verbindung verloren, verbinde neu …");
+  for (let i = 0; i < 10; i++) {
+    try { return await connectGatt(); }
+    catch (e) { await new Promise(r => setTimeout(r, 3000)); }
+  }
+  status("Display getrennt. Bitte neu verbinden.");
+}
+
+$("connect").onclick = async () => {
+  if (!navigator.bluetooth) return status("Kein Web Bluetooth. Seite in Bluefy öffnen.");
+  try {
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: "SkodaDisplay" }, { services: [SERVICE] }],
+      optionalServices: [SERVICE]
+    });
+    device.addEventListener("gattserverdisconnected", reconnect);
+    await connectGatt();
+    keepAwake();
+  } catch (e) {
+    status("Verbindung fehlgeschlagen: " + e.message);
+  }
+};
+
+$("test").onclick = () => {
+  if (!characteristic) return status("Zuerst das Display verbinden");
+  lastSent = "";
+  send("Hello World");
+};
+
+// ---------- Bildschirm und GPS ----------
+async function keepAwake() {
+  try { if (navigator.wakeLock) await navigator.wakeLock.request("screen"); } catch (e) {}
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) keepAwake(); });
+
+if (navigator.geolocation) {
+  navigator.geolocation.watchPosition(
+    g => {
+      if (simTimer) return;
+      const first = !position;
+      update([g.coords.latitude, g.coords.longitude]);
+      if (first && destination && !route) calculate();
+    },
+    e => status("GPS-Fehler: " + e.message),
+    { enableHighAccuracy: true, maximumAge: 1000 });
+} else {
+  status("Kein GPS verfügbar");
+}
+</script>
+</body>
+</html>
