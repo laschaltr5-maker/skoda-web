@@ -63,7 +63,8 @@ let position = null, marker = null, line = null;
 let route = null, destination = null;
 let offCount = 0, lastReroute = 0, simTimer = null;
 let characteristic = null, device = null;
-let pending = null, writing = false, lastSent = "";
+let speed = 0, writing = false;
+const pending = {}, sent = {};   // N = Hinweis, P = Routenlinie
 
 function status(t) { $("status").textContent = t; }
 
@@ -99,7 +100,7 @@ function buildRoute(osrm) {
     steps.push({ at: startAt, type: step.maneuver.type, modifier: step.maneuver.modifier,
                  exit: step.maneuver.exit, name: step.name || step.ref || "" });
   }
-  return { points, cum, steps, progress: 0, total: cum[cum.length - 1] };
+  return { points, cum, steps, progress: 0, total: cum[cum.length - 1], duration: osrm.duration };
 }
 
 // Sucht zuerst in der Nähe des letzten Fortschritts, sonst auf der ganzen Route
@@ -160,19 +161,72 @@ function update(p) {
   offCount = 0;
   route.progress = where.s;
 
-  if (route.total - where.s < 25) return show("⚑", "", "Ziel erreicht");
+  if (route.total - where.s < 25) return show("⚑", "", "Ziel erreicht", "Z");
   const next = route.steps.find(s => s.type !== "depart" && s.at > where.s + 10)
             || route.steps[route.steps.length - 1];
   const d = describe(next);
   if (next.type === "arrive") d.text = "Ziel";
-  show(d.arrow, formatDistance(Math.max(0, next.at - where.s)), d.text + (next.name ? " - " + next.name : ""));
+  const toTurn = Math.max(0, next.at - where.s);
+  show(d.arrow, formatDistance(toTurn), d.text + (next.name ? " - " + next.name : ""));
+  sendNav(code(next), toTurn, d.text, next.name);
+  sendPath(where.s);
 }
 
-function show(arrow, dist, text) {
+function show(arrow, dist, text, endCode) {
   $("arrow").textContent = arrow;
   $("dist").textContent = dist || "–";
   $("text").textContent = text;
-  send(dist ? "In " + dist + " " + text : text);
+  if (endCode) {
+    send("P", "P|");
+    send("N", ["N", endCode, -1, clean(text), "", 0, 0, "", 0].join("|"));
+  }
+}
+
+function code(s) {
+  if (s.type === "arrive") return "Z";
+  if (s.type === "roundabout" || s.type === "rotary") return "K" + (s.exit || "");
+  return { "left": "L", "right": "R", "slight left": "HL", "slight right": "HR",
+           "sharp left": "SL", "sharp right": "SR", "uturn": "U" }[s.modifier] || "G";
+}
+
+const clean = t => String(t).replace(/\|/g, " ").slice(0, 60);
+
+function sendNav(turn, toTurn, text, street) {
+  const rest = Math.max(0, route.total - route.progress);
+  const seconds = route.duration * rest / route.total;
+  const arrival = new Date(Date.now() + seconds * 1000)
+    .toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" });
+  send("N", ["N", turn, Math.round(toTurn), clean(text), clean(street), Math.round(rest),
+             Math.ceil(seconds / 60), arrival, Math.round(speed)].join("|"));
+}
+
+function pointAt(s) {
+  let i = 0;
+  while (i < route.cum.length - 2 && route.cum[i + 1] < s) i++;
+  const a = route.points[i], b = route.points[i + 1] || a;
+  const t = Math.max(0, Math.min(1, (s - route.cum[i]) / ((route.cum[i + 1] - route.cum[i]) || 1)));
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+}
+
+// Routenlinie in Metern, gedreht in Fahrtrichtung (x = rechts, y = voraus)
+function sendPath(s) {
+  const here = pointAt(s), ahead = pointAt(s + 20);
+  const r = Math.PI / 180, k = Math.cos(here[0] * r);
+  const local = p => [(p[1] - here[1]) * r * k * 6371000, (p[0] - here[0]) * r * 6371000];
+  const [ax, ay] = local(ahead);
+  const h = Math.atan2(ax, ay), cos = Math.cos(h), sin = Math.sin(h);
+  const from = Math.max(0, s - 60), to = Math.min(route.total, s + 350);
+  const inner = route.cum.map((c, i) => [c, route.points[i]])
+    .filter(([c]) => c > from && c < to && Math.abs(c - s) > 1);
+  const list = [[from, pointAt(from)], ...inner, [s, here], [to, pointAt(to)]]
+    .sort((a, b) => a[0] - b[0]);
+  const step = Math.max(1, Math.ceil(list.length / 34));
+  const out = list.filter((e, i) => i % step === 0 || i === list.length - 1 || e[0] === s)
+    .map(([, p]) => {
+      const [x, y] = local(p);
+      return Math.round(x * cos - y * sin) + "," + Math.round(x * sin + y * cos);
+    });
+  send("P", "P|" + out.join(" "));
 }
 
 async function calculate() {
@@ -231,7 +285,8 @@ $("sim").onclick = () => {
   let s = 0, i = 0;
   route.progress = 0;
   simTimer = setInterval(() => {
-    s += 25;
+    s += 14;
+    speed = 50;
     while (i < route.cum.length - 2 && route.cum[i + 1] < s) i++;
     const a = route.points[i], b = route.points[i + 1] || a;
     const len = (route.cum[i + 1] - route.cum[i]) || 1;
@@ -245,27 +300,23 @@ $("stop").onclick = () => {
   stopSimulation();
   route = null; destination = null;
   if (line) line.remove();
-  show("•", "", "Navigation beendet");
+  show("•", "", "Navigation beendet", "I");
 };
 
 // ---------- Bluetooth ----------
-// Displayschriften kennen oft keine Umlaute, daher ersetzen
-function plain(t) {
-  const map = { "ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss" };
-  return t.replace(/[äöüÄÖÜß]/g, c => map[c]).normalize("NFKD").replace(/[^\x20-\x7e]/g, "").slice(0, 100);
-}
-
-async function send(text) {
-  pending = plain(text);
+async function send(kind, text) {
+  pending[kind] = text;
   if (writing) return;
   writing = true;
-  while (characteristic && pending !== null && pending !== lastSent) {
-    const value = pending;
+  while (characteristic) {
+    const k = ["N", "P"].find(k => pending[k] !== undefined && pending[k] !== sent[k]);
+    if (!k) break;
+    const value = pending[k];
     try {
       const bytes = new TextEncoder().encode(value);
       if (characteristic.writeValueWithResponse) await characteristic.writeValueWithResponse(bytes);
       else await characteristic.writeValue(bytes);
-      lastSent = value;
+      sent[k] = value;
     } catch (e) {
       status("Senden fehlgeschlagen: " + e.message);
       break;
@@ -279,8 +330,8 @@ async function connectGatt() {
   const service = await server.getPrimaryService(SERVICE);
   characteristic = await service.getCharacteristic(CHARACTERISTIC);
   status("Display verbunden");
-  lastSent = "";
-  if (pending) send(pending);
+  delete sent.N; delete sent.P;
+  if (pending.N) send("N", pending.N);
 }
 
 async function reconnect() {
@@ -310,8 +361,9 @@ $("connect").onclick = async () => {
 
 $("test").onclick = () => {
   if (!characteristic) return status("Zuerst das Display verbinden");
-  lastSent = "";
-  send("Hello World");
+  delete sent.N; delete sent.P;
+  send("P", "P|0,-60 0,0 0,120 90,125 200,135");
+  send("N", "N|R|120|rechts abbiegen|Teststraße|4200|7|12:34|48");
 };
 
 // ---------- Bildschirm und GPS ----------
@@ -325,6 +377,7 @@ if (navigator.geolocation) {
     g => {
       if (simTimer) return;
       const first = !position;
+      speed = Math.max(0, (g.coords.speed || 0) * 3.6);
       update([g.coords.latitude, g.coords.longitude]);
       if (first && destination && !route) calculate();
     },
